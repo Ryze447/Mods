@@ -19,9 +19,9 @@ The spreadsheet contains four tabs:
 | `Captures` | F8 observations only. These do not affect holdings or P/L. |
 | `Transactions` | Confirmed BUY and SELL records. |
 | `Orders` | Manually confirmed Buy Order / Sell Offer snapshots and status. |
-| `Positions` | Rebuilt holdings, average cost, remaining cost basis and realised P/L. |
+| `Positions` | Rebuilt holdings, average cost, remaining cost basis, realised P/L and optional Bazaar liquidation estimate. |
 
-The ledger uses moving weighted-average cost basis. Buy fees are added to inventory cost. Sell fees reduce net proceeds. Realised P/L is calculated when a SELL transaction is recorded. Unrealised P/L is not calculated yet because that requires a reliable current sell-price feed.
+The ledger uses moving weighted-average cost basis. Buy fees are added to inventory cost. Sell fees reduce net proceeds. Realised P/L is calculated when a SELL transaction is recorded. The Apps Script menu **SkyInvest → Refresh Bazaar prices** fetches Hypixel's public Bazaar snapshot and estimates liquidation value using the weighted average of active buy orders (`quick_status.buyPrice`). Unrealised P/L is shown before any further selling fees and is only an estimate; it is blank for items that do not match a Bazaar product ID. The official API documents this as an aggregate market summary, not a personal order feed (<https://api.hypixel.net/>).
 
 ### Manual transaction request format
 
@@ -69,12 +69,12 @@ SELL uses the same fields with `transactionType: "SELL"`. Quantity and unitPrice
 
 Allowed order statuses: `OPEN`, `PARTIALLY_FILLED`, `FILLED`, `CANCELLED`, `EXPIRED`, `UNKNOWN`.
 
-Order snapshots are not automatically converted to transactions. Record the actual filled/claimed quantity as a BUY transaction when it is confirmed, and record a SELL transaction when the sale completes. This avoids counting unfilled orders as owned items.
+Order snapshots are not automatically converted to transactions. Record the actual filled/claimed quantity as a BUY transaction when it is confirmed, and record a SELL transaction when the sale completes. This avoids counting unfilled orders as owned items. Use **SkyInvest → Rebuild positions** to recalculate the ledger after spreadsheet corrections.
 
 ## Important limits
 
 - F8 captures the hovered stack only; it cannot safely infer the actual Bazaar order quantity or price.
-- The public Hypixel Bazaar API exposes market aggregates, not your personal order list or fill history.
+- The public Hypixel Bazaar API exposes market aggregates, not your personal order list or fill history. It can provide a rough current liquidation estimate, but cannot confirm your personal order fills.
 - Order status and filled quantities must currently be confirmed manually.
 - The mod does not place orders, collect items, click GUI controls, or automate gameplay.
 - This is bookkeeping software, not tax or financial reporting software.
