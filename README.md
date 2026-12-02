@@ -1,84 +1,120 @@
-# SkyInvest — Minecraft 26.2 (Fabric) starter
+# SkyInvest — Minecraft 26.2 (Fabric)
 
-SkyInvest is a client-side, user-triggered capture tool for Hypixel SkyBlock investment bookkeeping.
+Client-side Hypixel SkyBlock investment bookkeeping.
 
 ## Current implementation
 
-- Fabric client mod targeting Minecraft 26.2 / Java 25.
+- Fabric client scaffold targeting Minecraft 26.2 / Java 25.
 - F8 captures the item currently hovered in a container screen.
-- Each capture is written to `config/skyinvest/events.jsonl`.
-- If configured, the capture is POSTed to a Google Apps Script web app, which appends it to a `SkyInvest Log` tab.
-- Event IDs make sheet writes idempotent when a request is retried.
+- Captures are stored locally in `config/skyinvest/events.jsonl`.
+- Optional Google Apps Script sync stores F8 captures in a `Captures` tab.
+- The Apps Script backend now supports confirmed BUY/SELL ledger transactions, order snapshots, and weighted-average P/L calculations.
 
-## Important limits of this first build
+## Accounting and data model
 
-This is a **capture-and-sync MVP**, not yet a complete automatic order monitor.
+The spreadsheet contains four tabs:
 
-The F8 capture sees the hovered item stack, not the full Bazaar order record. In particular:
-- The stack count is not necessarily the quantity in your Buy Order.
-- The public Hypixel Bazaar endpoint exposes market aggregates, not your private order list or your personal fill history.
-- The mod does not infer a Buy Order's filled quantity, cancellation, expiry, or sale completion from public market data.
-- The sheet marks captures as `NEEDS_DETAILS` so they are not falsely reported as confirmed investments.
+| Tab | Purpose |
+| --- | --- |
+| `Captures` | F8 observations only. These do not affect holdings or P/L. |
+| `Transactions` | Confirmed BUY and SELL records. |
+| `Orders` | Manually confirmed Buy Order / Sell Offer snapshots and status. |
+| `Positions` | Rebuilt holdings, average cost, remaining cost basis, realised P/L and optional Bazaar liquidation estimate. |
 
-The next development stage needs verified, version-specific Bazaar GUI observations (and screenshots/sample tooltip text) to safely parse order details. A manual correction path is required for transactions the client cannot observe. This mod does not click Bazaar controls, place orders, collect items, or automate gameplay.
+The ledger uses moving weighted-average cost basis. Buy fees are added to inventory cost. Sell fees reduce net proceeds. Realised P/L is calculated when a SELL transaction is recorded. The Apps Script menu **SkyInvest → Refresh Bazaar prices** fetches Hypixel's public Bazaar snapshot and estimates liquidation value using the weighted average of active buy orders (`quick_status.buyPrice`). Unrealised P/L is shown before any further selling fees and is only an estimate; it is blank for items that do not match a Bazaar product ID. The official API documents this as an aggregate market summary, not a personal order feed (<https://api.hypixel.net/>).
+
+### Manual transaction request format
+
+Send a JSON POST to the Apps Script endpoint. The `sharedSecret` must match the Apps Script Script Property.
+
+BUY example:
+
+```json
+{
+  "sharedSecret": "YOUR_SECRET",
+  "eventId": "unique-event-id",
+  "eventType": "TRANSACTION",
+  "transactionType": "BUY",
+  "timestamp": "2026-12-02T10:00:00Z",
+  "itemName": "Enchanted Diamond",
+  "itemId": "ENCHANTED_DIAMOND",
+  "quantity": 128,
+  "unitPrice": 1200,
+  "fee": 0,
+  "source": "MANUAL",
+  "notes": "Claimed from Bazaar order"
+}
+```
+
+SELL uses the same fields with `transactionType: "SELL"`. Quantity and unitPrice are required; fee defaults to zero. A sale larger than the recorded position is flagged for review and is not allowed to create negative holdings.
+
+### Manual order snapshot request format
+
+```json
+{
+  "sharedSecret": "YOUR_SECRET",
+  "eventId": "unique-snapshot-event-id",
+  "eventType": "ORDER_UPSERT",
+  "orderId": "local-order-reference-001",
+  "side": "BUY",
+  "itemName": "Enchanted Diamond",
+  "itemId": "ENCHANTED_DIAMOND",
+  "limitPrice": 1100,
+  "targetQuantity": 1000,
+  "filledQuantity": 250,
+  "status": "PARTIALLY_FILLED",
+  "source": "MANUAL_CONFIRMATION"
+}
+```
+
+Allowed order statuses: `OPEN`, `PARTIALLY_FILLED`, `FILLED`, `CANCELLED`, `EXPIRED`, `UNKNOWN`.
+
+Order snapshots are not automatically converted to transactions. Record the actual filled/claimed quantity as a BUY transaction when it is confirmed, and record a SELL transaction when the sale completes. This avoids counting unfilled orders as owned items. Use **SkyInvest → Rebuild positions** to recalculate the ledger after spreadsheet corrections.
+
+## Important limits
+
+- F8 captures the hovered stack only; it cannot safely infer the actual Bazaar order quantity or price.
+- The public Hypixel Bazaar API exposes market aggregates, not your personal order list or fill history. It can provide a rough current liquidation estimate, but cannot confirm your personal order fills.
+- Order status and filled quantities must currently be confirmed manually.
+- The mod does not place orders, collect items, click GUI controls, or automate gameplay.
+- This is bookkeeping software, not tax or financial reporting software.
 
 ## Build
 
-Requirements:
-- JDK 25
-- Gradle 9.7.1 or use the Gradle wrapper generated by your IDE
-- Fabric Loader and Fabric API for Minecraft 26.2
-
-From this directory:
+Requirements: JDK 25 and Gradle 9.7.1 (or a Gradle wrapper).
 
 ```bash
 gradle build
 ```
 
-The output JAR should be in `build/libs/`.
-
-If your IDE generates a wrapper, use `gradlew.bat build` on Windows.
+Output JAR: `build/libs/skyinvest-0.1.0.jar`.
 
 ## Install
 
 1. Build the project.
-2. Copy `build/libs/skyinvest-0.1.0.jar` into your Minecraft 26.2 Fabric `mods` folder.
-3. Start Minecraft with Fabric.
-4. Open an inventory or Bazaar GUI, hover an item, and press F8.
-5. The event is saved locally even if Google Sheets is not configured.
+2. Copy the JAR into the Minecraft 26.2 Fabric `mods` folder.
+3. Start Minecraft, open an inventory/Bazaar container, hover an item and press F8.
+4. Captures are stored locally and optionally synced to Google Sheets.
 
 ## Google Sheets setup
 
-Use the Google Sheet you supplied. The Google Drive connection is not available in this environment, so this project does not modify your spreadsheet automatically until you deploy the script yourself.
-
-1. Open your Google Sheet.
-2. Open **Extensions → Apps Script**.
-3. Replace the editor contents with `apps-script/Code.gs`.
-4. In Apps Script, open **Project Settings → Script Properties**.
-5. Add `SKYINVEST_SHARED_SECRET` with a long random value.
-6. Run `setupSkyInvestSheet` once and approve the requested spreadsheet permission.
-7. Deploy → New deployment → Web app.
-8. Set **Execute as** to your account. Choose the access setting appropriate for your account and risk tolerance. Anyone-with-link deployments are less restrictive; the shared secret is still required by this script.
-9. Copy the deployed `/exec` URL.
-10. Open `config/skyinvest/settings.properties` after running the mod once and set:
+1. Open your Google Sheet and choose **Extensions → Apps Script**.
+2. Replace the script with `apps-script/Code.gs`.
+3. In **Project Settings → Script Properties**, add `SKYINVEST_SHARED_SECRET` with a long random value.
+4. Run `setupSkyInvestSheet` once and approve the spreadsheet permission.
+5. Deploy as a Web App, execute as your account, and select an access setting appropriate to your security needs.
+6. Copy the deployed `/exec` URL.
+7. After running the mod once, edit `config/skyinvest/settings.properties`:
 
 ```properties
 web_app_url=https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec
 shared_secret=THE_SAME_SECRET
 ```
 
-11. Restart Minecraft and press F8 over an item. A row should appear in `SkyInvest Log`.
+8. Restart Minecraft. F8 captures will sync to the `Captures` tab.
 
-Do not share the web-app URL together with the shared secret. If the secret is exposed, rotate it in Apps Script and the local settings file.
+Do not share the web-app URL and secret together. Rotate the secret if exposed.
 
-## Planned next stage
+## Compatibility status
 
-- Bazaar screen parser for Buy Order / Sell Offer quantity, unit price, filled amount and status.
-- Explicit transaction form for claimed items and manual purchases.
-- Fill/sale event ledger and weighted-average cost basis.
-- Realised and unrealised P/L, fees, ROI and position summaries.
-- Retry queue and sync status indicator.
-
-## Compatibility note
-
-Minecraft 26.2 APIs are relatively new. The source is a first implementation scaffold and has not been run inside your exact client/modpack. If compilation fails, share the complete Gradle error and the modpack's Fabric Loader/API versions so the source can be adjusted to that environment.
+The source is a development scaffold and has not yet been compiled or tested against your exact Minecraft/Fabric client. If Gradle reports an error, provide the full error output and your installed Fabric Loader/API versions.
