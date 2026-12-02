@@ -38,7 +38,8 @@ const HEADERS = {
   Positions: [
     'Item', 'SkyBlock Item ID', 'Held Quantity', 'Average Cost / Unit',
     'Remaining Cost Basis', 'Realised P/L', 'Units Bought', 'Units Sold',
-    'Total Buy Spend', 'Total Sell Proceeds', 'Last Updated'
+    'Total Buy Spend', 'Total Sell Proceeds', 'Last Updated',
+    'Current Instant-Sell Price', 'Estimated Liquidation Value', 'Unrealised P/L (pre-fee)', 'Price Updated'
   ]
 };
 
@@ -97,12 +98,11 @@ function ensureSheets_(ss) {
 }
 
 function eventExists_(ss, eventId) {
-  return Object.keys(HEADERS).some(name => {
+  // Event ID is column B in Captures and Transactions only.
+  return [SHEETS.CAPTURES, SHEETS.TRANSACTIONS].some(name => {
     const sheet = ss.getSheetByName(name);
     if (!sheet || sheet.getLastRow() < 2) return false;
-    const eventColumn = name === SHEETS.ORDERS ? 0 : 2;
-    if (eventColumn === 0) return false; // Orders are keyed by orderId; upserts are intentionally repeatable.
-    const values = sheet.getRange(2, eventColumn, sheet.getLastRow() - 1, 1).getValues();
+    const values = sheet.getRange(2, 2, sheet.getLastRow() - 1, 1).getValues();
     return values.some(row => String(row[0]) === eventId);
   });
 }
@@ -133,6 +133,9 @@ function appendTransaction_(ss, data) {
   const itemId = String(data.itemId || '').trim();
   const itemName = String(data.itemName || '').trim();
   if (!itemId || !itemName) return { ok: false, error: 'itemId and itemName are required.' };
+  if (side === 'SELL' && quantity > currentHeldQuantity_(ss, itemId) + 1e-9) {
+    return { ok: false, error: 'Sell quantity exceeds recorded holdings. Record the opening inventory first or correct the quantity.' };
+  }
 
   const gross = quantity * unitPrice;
   const netCashFlow = side === 'BUY' ? -(gross + fee) : gross - fee;
@@ -229,13 +232,7 @@ function refreshPositions_(ss) {
       p.bought += qty;
       p.buySpend += cost;
     } else if (side === 'SELL') {
-      if (qty > p.held + 1e-9) {
-        // Do not silently create negative inventory. Marking is surfaced in Notes
-        // on the transaction row for the user to correct.
-        const txRow = rows.indexOf(row) + 2;
-        tx.getRange(txRow, 12).setValue('REVIEW REQUIRED: sell quantity exceeds recorded holdings.');
-        return;
-      }
+      if (qty > p.held + 1e-9) return; // Defensive guard for legacy invalid rows.
       const averageCost = p.held > 0 ? p.basis / p.held : 0;
       const costRemoved = averageCost * qty;
       const proceeds = qty * price - fee;
@@ -255,10 +252,80 @@ function refreshPositions_(ss) {
     return [
       p.name, p.id, round_(p.held), round_(avg), round_(p.basis),
       round_(p.realised), round_(p.bought), round_(p.sold),
-      round_(p.buySpend), round_(p.sellProceeds), p.lastUpdated
+      round_(p.buySpend), round_(p.sellProceeds), p.lastUpdated,
+      '', '', '', ''
     ];
   });
   if (values.length) out.getRange(2, 1, values.length, HEADERS.Positions.length).setValues(values);
+}
+
+
+function currentHeldQuantity_(ss, itemId) {
+  const sheet = ss.getSheetByName(SHEETS.TRANSACTIONS);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, HEADERS.Transactions.length).getValues();
+  rows.sort((a, b) => new Date(a[0]).getTime() - new Date(b[0]).getTime());
+  return rows.reduce((held, row) => {
+    if (String(row[4]) !== itemId) return held;
+    const qty = Number(row[5]) || 0;
+    if (String(row[2]).toUpperCase() === 'BUY') return held + qty;
+    if (String(row[2]).toUpperCase() === 'SELL') return Math.max(0, held - qty);
+    return held;
+  }, 0);
+}
+
+/**
+ * Pulls the public Bazaar snapshot and adds an estimated instant-sell value
+ * to Positions. Hypixel quick_status.buyPrice represents the weighted average
+ * of active buy orders, i.e. the approximate price for selling immediately.
+ * This is a market estimate, not a guaranteed execution price.
+ */
+function refreshBazaarPrices() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureSheets_(ss);
+  const response = UrlFetchApp.fetch('https://api.hypixel.net/v2/skyblock/bazaar', {
+    muteHttpExceptions: true
+  });
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Hypixel Bazaar API returned HTTP ' + response.getResponseCode());
+  }
+  const payload = JSON.parse(response.getContentText());
+  if (!payload.success || !payload.products) throw new Error('Hypixel Bazaar API response was unsuccessful.');
+
+  const sheet = ss.getSheetByName(SHEETS.POSITIONS);
+  if (sheet.getLastRow() < 2) return;
+  const now = new Date().toISOString();
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, HEADERS.Positions.length).getValues();
+  rows.forEach((row, i) => {
+    const itemId = String(row[1] || '');
+    const qty = Number(row[2]) || 0;
+    const basis = Number(row[4]) || 0;
+    const product = payload.products[itemId];
+    if (!product || !product.quick_status || !Number.isFinite(Number(product.quick_status.buyPrice))) {
+      sheet.getRange(i + 2, 12, 1, 4).setValues([['', '', '', now]]);
+      return;
+    }
+    const instantSell = Number(product.quick_status.buyPrice);
+    const value = qty * instantSell;
+    sheet.getRange(i + 2, 12, 1, 4).setValues([[
+      instantSell, round_(value), round_(value - basis), now
+    ]]);
+  });
+}
+
+/** Adds a spreadsheet menu for refreshing the public Bazaar price snapshot. */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('SkyInvest')
+    .addItem('Refresh Bazaar prices', 'refreshBazaarPrices')
+    .addItem('Rebuild positions', 'rebuildPositions')
+    .addToUi();
+}
+
+function rebuildPositions() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureSheets_(ss);
+  refreshPositions_(ss);
 }
 
 function positiveNumber_(value, field) {
